@@ -14,7 +14,14 @@ import rates
 import scraper
 
 UZ = timezone(timedelta(hours=5))  # Asia/Tashkent
-REFRESH_MINUTES = float(os.environ.get("REFRESH_MINUTES", "15"))  # har 15 daqiqada yangilash
+REFRESH_MINUTES = float(os.environ.get("REFRESH_MINUTES", "15"))        # PVC va boshqa non-live materiallar
+LIVE_POLL_SECONDS = float(os.environ.get("LIVE_POLL_SECONDS", "10"))    # Aluminium so'rov oralig'i
+SAVE_EVERY_SECONDS = float(os.environ.get("SAVE_EVERY_SECONDS", "60"))  # Bazaga yozish oralig'i
+LIVE_MATERIALS = [
+    m.strip()
+    for m in os.environ.get("LIVE_MATERIALS", "Aluminium").split(",")
+    if m.strip() in scraper.SOURCES
+]
 
 META = {
     "Aluminium": {"currency": "USD", "unit": "LME-derived", "tag": "AL"},
@@ -25,7 +32,9 @@ app = Flask(__name__)
 db.init_db()
 
 _lock = threading.Lock()
+_live_lock = threading.Lock()
 _state = {"running": False, "error": None}
+_live_data = {}  # {name: {"price", "change", "pct", "ts", "status"}}
 
 
 def utc_to_epoch(ts):
@@ -36,9 +45,46 @@ def to_local(ts_utc):
     return datetime.fromtimestamp(utc_to_epoch(ts_utc), UZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def live_loop(name, url):
+    """Yengil curl_cffi fon oqimi: xotirada tez-tez yangilaydi, DBga esa kamroq yozadi."""
+    last_save = 0.0
+    while True:
+        try:
+            q = scraper.fetch_one(url, retries=1)
+            now = time.time()
+            with _live_lock:
+                _live_data[name] = {
+                    "price": q["price"],
+                    "change": q["change"],
+                    "pct": q["pct"],
+                    "ts": now,
+                    "status": "live",
+                }
+            if now - last_save >= SAVE_EVERY_SECONDS:
+                db.save_price(
+                    name,
+                    q["price"],
+                    q["change"],
+                    q["pct"],
+                    rates.get(META.get(name, {}).get("currency")),
+                )
+                last_save = now
+        except Exception as e:
+            print(f"LIVE ERROR {name}: {e}")
+            with _live_lock:
+                cur = _live_data.get(name, {})
+                cur.setdefault("price", None)
+                cur.setdefault("change", None)
+                cur.setdefault("pct", None)
+                cur.setdefault("ts", None)
+                cur["status"] = "retrying"
+                _live_data[name] = cur
+        time.sleep(LIVE_POLL_SECONDS)
+
+
 def refresh():
-    """Scrape all materials via lightweight curl_cffi and store them."""
-    names = list(scraper.SOURCES.keys())
+    """Non-live materiallarni yangilash va bazaga saqlash."""
+    names = [n for n in scraper.SOURCES if n not in LIVE_MATERIALS]
     if not names or not _lock.acquire(blocking=False):
         return
     _state["running"], _state["error"] = True, None
@@ -74,8 +120,12 @@ def snapshot():
         spark.setdefault(r["material"], []).append(r["price"])
 
     cards = []
+    with _live_lock:
+        live_copy = {k: dict(v) for k, v in _live_data.items()}
+
     for name, url in scraper.SOURCES.items():
         meta = META.get(name, {"currency": "", "unit": "", "tag": name[:3].upper()})
+        is_live = name in LIVE_MATERIALS
         card = {
             "name": name,
             "url": url,
@@ -83,21 +133,30 @@ def snapshot():
             "change": None,
             "pct": None,
             "ts": None,
-            "mode": "scheduled",
+            "mode": "live" if is_live else "scheduled",
             "fx": rates.get(meta["currency"]),
             "fx_date": (rates.info(meta["currency"]) or {}).get("date"),
             "status": "empty",
             "spark": spark.get(name, [])[-60:],
             **meta,
         }
+        st = live_copy.get(name)
         row = latest_by.get(name)
-        if row:
+        if st and st["price"] is not None:
+            card.update(
+                price=st["price"],
+                change=st["change"],
+                pct=st["pct"],
+                ts=st["ts"],
+                status=st["status"],
+            )
+        elif row:
             card.update(
                 price=row["price"],
                 change=row["change"],
                 pct=row["change_pct"],
                 ts=utc_to_epoch(row["fetched_at"]),
-                status="scheduled",
+                status="connecting" if is_live else "scheduled",
             )
         cards.append(card)
 
@@ -196,6 +255,12 @@ def download():
 
 def start_background():
     rates.start()
+    for name in LIVE_MATERIALS:
+        threading.Thread(
+            target=live_loop,
+            args=(name, scraper.SOURCES[name]),
+            daemon=True,
+        ).start()
     sched = BackgroundScheduler(timezone="UTC")
     sched.add_job(
         refresh,
@@ -207,8 +272,8 @@ def start_background():
     )
     sched.start()
     have = {r["material"] for r in db.latest()}
-    if any(n not in have for n in scraper.SOURCES):
-        refresh_async()  # first run: fill cards right away
+    if any(n not in have for n in scraper.SOURCES if n not in LIVE_MATERIALS):
+        refresh_async()
 
 
 if os.environ.get("START_BACKGROUND", "1") == "1":
